@@ -10,9 +10,8 @@ from test_framework.utils import (
     COIN,
     sign_and_broadcast,
     sign_and_broadcast_psbt,
-    USE_TAPROOT,
 )
-from test_framework.serializations import PSBT
+from test_framework.serializations import PSBT, PSBT_GLOBAL_UNSIGNED_TX
 
 
 def get_coin(lianad, outpoint_or_txid):
@@ -426,9 +425,6 @@ def test_rescan_and_recovery(lianad, bitcoind):
     sign_and_broadcast(lianad, bitcoind, reco_psbt, recovery=True)
 
 
-@pytest.mark.skipif(
-    USE_TAPROOT, reason="Needs a finalizer implemented in the Python test framework."
-)
 def test_conflicting_unconfirmed_spend_txs(lianad, bitcoind):
     """Test we'll update the spending txid of a coin if a conflicting spend enters our mempool."""
     # Get an (unconfirmed, on purpose) coin to be spent by 2 different txs.
@@ -453,6 +449,9 @@ def test_conflicting_unconfirmed_spend_txs(lianad, bitcoind):
     )
     psbt_b.tx.vout[0].nValue -= 10_000
     psbt_b.tx.rehash()
+    # The PSBT is serialized from its global unsigned transaction, keep it in sync
+    # (the Taproot signer is an external binary that receives the serialized PSBT).
+    psbt_b.g.map[PSBT_GLOBAL_UNSIGNED_TX] = psbt_b.tx.serialize_without_witness()
     txid_b = psbt_b.tx.txid()
 
     # Sign and broadcast the first Spend transaction.

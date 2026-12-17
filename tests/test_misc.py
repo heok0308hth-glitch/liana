@@ -1,3 +1,4 @@
+import copy
 import logging
 import os
 import pytest
@@ -101,6 +102,115 @@ def test_multisig(lianad_multisig, bitcoind):
     signed_psbt = lianad_multisig.signer.sign_psbt(reco_psbt, {10: [1, 4]})
     lianad_multisig.rpc.updatespend(signed_psbt.to_base64())
     lianad_multisig.rpc.broadcastspend(txid)
+
+
+def finalize_and_broadcast(lianad, bitcoind, signed_psbt):
+    """Finalize a PSBT with the test framework, cross-check it against bitcoind and
+    broadcast it. Returns the witness stacks of the transaction."""
+    finalized = lianad.finalize_psbt(copy.deepcopy(signed_psbt))
+    tx_hex = finalized.tx.serialize_with_witness().hex()
+    # bitcoind 24 cannot finalize Taproot miniscript, newer versions must agree with us.
+    if IS_NOT_BITCOIND_24:
+        res = bitcoind.rpc.finalizepsbt(signed_psbt.to_base64())
+        assert res["complete"] and res["hex"] == tx_hex
+    txid = bitcoind.rpc.sendrawtransaction(tx_hex)
+    bitcoind.generate_block(1, wait_for_mempool=txid)
+    wait_for(
+        lambda: lianad.rpc.getinfo()["block_height"] == bitcoind.rpc.getblockcount()
+    )
+    return [w.scriptWitness.stack for w in finalized.tx.wit.vtxinwit]
+
+
+@pytest.mark.skipif(
+    not USE_TAPROOT, reason="Tests the Taproot finalizer of the test framework."
+)
+def test_taproot_finalizer(lianad_multisig, bitcoind):
+    """Test finalizing Taproot PSBTs spending multi_a() leaves."""
+    addr = lianad_multisig.rpc.getnewaddress()["address"]
+    txid = bitcoind.rpc.sendtoaddress(addr, 1)
+    bitcoind.generate_block(1, wait_for_mempool=txid)
+    wait_for(lambda: len(lianad_multisig.rpc.listcoins()["coins"]) == 1)
+    coin = lianad_multisig.rpc.listcoins()["coins"][0]
+
+    # The primary path is a 3-of-4 multi_a() leaf. Signing with all but the second
+    # key gives the stack [sig4, sig3, <empty>, sig1, script, control block].
+    res = lianad_multisig.rpc.createspend(
+        {bitcoind.rpc.getnewaddress(): 99_000_000}, [coin["outpoint"]], 1
+    )
+    psbt = PSBT.from_base64(res["psbt"])
+    signed = lianad_multisig.signer.sign_psbt(psbt, [0, 2, 3])
+    (stack,) = finalize_and_broadcast(lianad_multisig, bitcoind, signed)
+    assert [len(e) for e in stack[:4]] == [64, 64, 0, 64]
+    assert len(stack) == 6 and len(stack[5]) == 33 + 32
+
+    # Not enough signatures for any leaf.
+    signed = lianad_multisig.signer.sign_psbt(psbt, [0, 2])
+    with pytest.raises(ValueError):
+        lianad_multisig.finalize_psbt(signed)
+
+    # The recovery path is a 2-of-5 multi_a() leaf behind a timelock.
+    bitcoind.generate_block(10)
+    wait_for(
+        lambda: lianad_multisig.rpc.getinfo()["block_height"]
+        == bitcoind.rpc.getblockcount()
+    )
+    res = lianad_multisig.rpc.createrecovery(bitcoind.rpc.getnewaddress(), 2)
+    psbt = PSBT.from_base64(res["psbt"])
+    signed = lianad_multisig.signer.sign_psbt(psbt, {10: [1, 4]})
+    (stack,) = finalize_and_broadcast(lianad_multisig, bitcoind, signed)
+    assert [len(e) for e in stack[:5]] == [64, 0, 0, 64, 0]
+
+
+@pytest.mark.skipif(
+    not USE_TAPROOT, reason="Tests the Taproot finalizer of the test framework."
+)
+def test_taproot_finalizer_multipath(lianad_multipath, bitcoind):
+    """Test finalizing the or_d() / or_i() branches of a single-leaf descriptor."""
+
+    def get_coin():
+        addr = lianad_multipath.rpc.getnewaddress()["address"]
+        txid = bitcoind.rpc.sendtoaddress(addr, 1)
+        bitcoind.generate_block(1, wait_for_mempool=txid)
+        wait_for(
+            lambda: len(lianad_multipath.rpc.listcoins(["confirmed"])["coins"]) == 1
+        )
+        return lianad_multipath.rpc.listcoins(["confirmed"])["coins"][0]
+
+    # Primary path, the left branch of the or_d(). No selector is needed.
+    coin = get_coin()
+    res = lianad_multipath.rpc.createspend(
+        {bitcoind.rpc.getnewaddress(): 50_000_000}, [coin["outpoint"]], 2
+    )
+    signed = lianad_multipath.signer.sign_psbt(PSBT.from_base64(res["psbt"]), [0, 1, 2])
+    (stack,) = finalize_and_broadcast(lianad_multipath, bitcoind, signed)
+    assert [len(e) for e in stack[:4]] == [0, 64, 64, 64]
+    assert len(stack) == 6
+
+    # First recovery path: left branch of the or_i(), so its selector is 0x01 and the
+    # or_d() primary multi_a() is dissatisfied with 4 empty elements.
+    bitcoind.generate_block(10)
+    wait_for(
+        lambda: lianad_multipath.rpc.getinfo()["block_height"]
+        == bitcoind.rpc.getblockcount()
+    )
+    res = lianad_multipath.rpc.createrecovery(bitcoind.rpc.getnewaddress(), 2)
+    signed = lianad_multipath.signer.sign_psbt(
+        PSBT.from_base64(res["psbt"]), {10: [0, 1, 2]}
+    )
+    (stack,) = finalize_and_broadcast(lianad_multipath, bitcoind, signed)
+    assert stack[5:10] == [b"\x01", b"", b"", b"", b""]
+
+    # Second recovery path: right branch of the or_i(), so its selector is empty.
+    get_coin()
+    bitcoind.generate_block(20)
+    wait_for(
+        lambda: lianad_multipath.rpc.getinfo()["block_height"]
+        == bitcoind.rpc.getblockcount()
+    )
+    res = lianad_multipath.rpc.createrecovery(bitcoind.rpc.getnewaddress(), 2, 20)
+    signed = lianad_multipath.signer.sign_psbt(PSBT.from_base64(res["psbt"]), {20: [7]})
+    (stack,) = finalize_and_broadcast(lianad_multipath, bitcoind, signed)
+    assert stack[-7:-2] == [b"", b"", b"", b"", b""]
 
 
 def test_multipath(lianad_multipath, bitcoind):
