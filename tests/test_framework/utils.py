@@ -90,13 +90,6 @@ def get_txid(hex_tx):
 def sign_and_broadcast(lianad, bitcoind, psbt, recovery=False):
     """Sign a PSBT, finalize it, extract the transaction and broadcast it."""
     signed_psbt = lianad.signer.sign_psbt(psbt, recovery)
-    # Under Taproot i didn't bother implementing a finalizer in the test suite.
-    if USE_TAPROOT:
-        lianad.rpc.updatespend(signed_psbt.to_base64())
-        txid = signed_psbt.tx.txid().hex()
-        lianad.rpc.broadcastspend(txid)
-        lianad.rpc.delspendtx(txid)
-        return txid
     finalized_psbt = lianad.finalize_psbt(signed_psbt)
     tx = finalized_psbt.tx.serialize_with_witness().hex()
     return bitcoind.rpc.sendrawtransaction(tx)

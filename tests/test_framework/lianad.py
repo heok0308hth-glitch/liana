@@ -2,7 +2,7 @@ import logging
 import os
 import shutil
 
-from bip380.descriptors import Descriptor
+from bip380.descriptors import Descriptor, TrDescriptor
 from bip380.miniscript import SatisfactionMaterial
 from test_framework.utils import (
     BITCOIN_BACKEND_TYPE,
@@ -22,6 +22,7 @@ from test_framework.serializations import (
     PSBT_IN_PARTIAL_SIG,
     PSBT_IN_FINAL_SCRIPTWITNESS,
 )
+from test_framework.signer import finalize_psbt_taproot
 
 
 class Lianad(TailableProc):
@@ -73,6 +74,10 @@ class Lianad(TailableProc):
         :returns: PSBT with finalized inputs.
         """
         assert isinstance(psbt, PSBT)
+
+        # python-bip380 cannot satisfy Liana's Taproot descriptors, use our own finalizer.
+        if isinstance(self.multi_desc, TrDescriptor):
+            return finalize_psbt_taproot(psbt)
 
         # Create a witness for each input of the transaction.
         for i, psbt_in in enumerate(psbt.i):
